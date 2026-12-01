@@ -99,6 +99,10 @@ class TraceState:
     # Whether we asked the archive whether this trace already exists (it may
     # have been archived before a process restart).
     archive_checked: bool = False
+    # True while the archive-existence read is in flight.  A trace in this
+    # state may already live in SQLite, so it must never be chosen as an
+    # eviction victim before the answer comes back.
+    archive_checking: bool = False
 
     write_failed: bool = False
     retry_attempts: int = 0

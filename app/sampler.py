@@ -21,6 +21,14 @@ Design rules
   batch under the lock, releases the lock for the write, and re-takes it to
   commit the result.  The snapshot frees staging capacity before disk I/O,
   so other traces can keep staging while a write is in progress.
+* After a restart the in-memory state is gone but the SQLite archive is not.
+  The first report for an unknown trace triggers an archive-existence read
+  performed without the lock.  While that read is in flight the trace is
+  flagged ``archive_checking`` and therefore excluded from eviction and
+  expiry, so an in-window re-report of an already-archived chain can never
+  be dropped to make room.  Capacity is re-evaluated once the verdict is in;
+  a confirmed-archived trace stays immune, an unknown one becomes an
+  ordinary eviction candidate.
 """
 
 from __future__ import annotations
@@ -95,18 +103,24 @@ class TailSampler:
                 "expired": True,
             }
 
-        need_archive_check = False
+        duplicate = False
+        needs_check = False
         with self._lock:
             trace = self._traces.get(span.trace_id)
             if trace is None:
                 trace = self._create_state_locked(span.trace_id, now)
+                # The trace may have been archived before a restart.  Mark it
+                # *before* staging so capacity enforcement while the read is
+                # in flight cannot evict a chain that might already live in
+                # SQLite.
+                trace.archive_checking = True
+                needs_check = True
 
             if span.span_id in trace.seen:
                 # A re-report never stores a second copy, but it is a good
                 # moment to retry a write that previously failed.
                 duplicate = True
             else:
-                duplicate = False
                 trace.seen.add(span.span_id)
                 trace.staged.append(span)
                 trace.observe_start(span.request_start_ms)
@@ -116,8 +130,8 @@ class TailSampler:
                     trace.error_spans += 1
                 self._enforce_capacity_locked()
                 if self._traces.get(span.trace_id) is not trace:
-                    # This very report pushed the trace over the cap and the
-                    # whole (error-free) chain was evicted.
+                    # This very report pushed an error-free chain over the cap
+                    # and it was evicted whole.
                     return {
                         "trace_id": span.trace_id,
                         "span_id": span.span_id,
@@ -125,28 +139,35 @@ class TailSampler:
                         "accepted": False,
                         "evicted": True,
                     }
-
             should_flush = bool(trace.staged) and (
                 trace.has_error or trace.archived or duplicate
             )
-            if (
-                not trace.has_error
-                and not trace.archived
-                and not trace.archive_checked
-            ):
-                need_archive_check = True
 
-        if need_archive_check:
-            # The trace may have been archived before a restart.  This is a
-            # single indexed read, done without the lock so staging and
-            # writes of other traces never wait on it.
+        if needs_check:
+            # A single indexed read, done without the lock so staging and
+            # writes of other traces never wait on it.  The trace stays out of
+            # eviction/expiry selection via ``archive_checking`` until we
+            # return, so the state object cannot disappear underneath us.
             exists = self._store.trace_exists(span.trace_id)
             with self._lock:
+                trace.archive_checking = False
                 trace.archive_checked = True
                 if exists:
                     trace.archived = True
-                    if trace.staged:
-                        should_flush = True
+                # Now that the verdict is known the chain is an ordinary
+                # eviction candidate; settle any capacity it occupied while
+                # protected.  An archived trace is still immune below.
+                self._enforce_capacity_locked()
+                if self._traces.get(span.trace_id) is not trace:
+                    return {
+                        "trace_id": span.trace_id,
+                        "span_id": span.span_id,
+                        "status": "evicted",
+                        "accepted": False,
+                        "evicted": True,
+                    }
+                if trace.archived and trace.staged:
+                    should_flush = True
 
         outcome = (
             self._flush_trace(trace, force=duplicate) if should_flush else None
@@ -279,7 +300,11 @@ class TailSampler:
         candidates = [
             t
             for t in self._traces.values()
-            if not t.has_error and not t.archived and not t.flushing and t.staged
+            if not t.has_error
+            and not t.archived
+            and not t.archive_checking
+            and not t.flushing
+            and t.staged
         ]
         if not candidates:
             return None
@@ -333,6 +358,7 @@ class TailSampler:
                 for t in self._traces.values()
                 if now > t.window_end(self._settings.retention_ms)
                 and not t.flushing
+                and not t.archive_checking
             ]
 
         retried = 0

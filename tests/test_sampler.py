@@ -365,3 +365,233 @@ def test_repeated_eviction_accumulates_lost_segments(sampler, store, clock, sett
     archived = store.get_trace("victim")
     assert archived["dropped"] is True
     assert archived["dropped_segments"] >= 1
+
+
+# -- restart vs. capacity ---------------------------------------------------
+def test_restarted_archive_absorbs_reports_while_staging_is_full(
+    settings, store, clock
+):
+    """The headline bug: after a restart, filling the staging cap must not
+    evict in-window re-reports of a trace that is already archived.  They
+    must merge into the original archive row instead."""
+    from app.sampler import TailSampler
+
+    start = clock.now - 5_000
+
+    # Before the restart: one error trace is archived.
+    TailSampler(store, settings, clock=clock).ingest(
+        span("archived", "gw", start, error=True)
+    )
+    assert store.get_trace("archived")["span_count"] == 1
+
+    # Restart: no in-memory state survives, the SQLite volume does.
+    restarted = TailSampler(store, settings, clock=clock)
+
+    # Fill staging to the cap with a fresh, error-free chain.
+    for i in range(settings.max_staged_spans):
+        restarted.ingest(span("filler", f"f-{i}", start + i))
+    assert restarted.stats()["staged_spans"] == settings.max_staged_spans
+
+    # An in-window normal (non-error) segment of the archived trace arrives.
+    result = restarted.ingest(
+        span("archived", "down", start + 10, parent="gw", service="svc")
+    )
+    assert result["status"] == "accepted"
+    assert result["archived"] is True
+
+    trace = store.get_trace("archived")
+    assert trace["span_count"] == 2
+    # Nothing was actually dropped for this chain.
+    assert trace["dropped"] is False
+    assert trace["dropped_segments"] == 0
+    assert trace["missing_parent_span_ids"] == []
+
+
+def test_restarted_archive_not_evicted_even_when_it_is_oldest(
+    settings, store, clock
+):
+    """The archived trace is re-created first (so it is the oldest state),
+    then the cap is filled.  It still must not be picked as a victim."""
+    from app.sampler import TailSampler
+
+    start = clock.now - 5_000
+    TailSampler(store, settings, clock=clock).ingest(
+        span("archived", "gw", start, error=True)
+    )
+
+    restarted = TailSampler(store, settings, clock=clock)
+    first = restarted.ingest(
+        span("archived", "down", start + 5, parent="gw")
+    )
+    assert first["archived"] is True
+
+    clock.advance(10)
+    for i in range(settings.max_staged_spans):
+        restarted.ingest(span("filler", f"f-{i}", start + i))
+
+    # The archived chain was flushed and never evicted; its empty state is
+    # kept around only to merge further in-window re-reports.
+    summary = restarted.staged_summary("archived")
+    assert summary["archived"] is True
+    assert summary["staged_spans"] == 0
+    assert store.get_trace("archived")["span_count"] == 2
+    assert store.get_trace("archived")["dropped_segments"] == 0
+
+
+def test_restarted_re_report_failure_keeps_segment_staged(settings, store, clock):
+    """A write failure while merging a re-report after restart must leave the
+    segment in staging and let an in-window re-report succeed."""
+    from app.sampler import TailSampler
+
+    start = clock.now - 5_000
+    TailSampler(store, settings, clock=clock).ingest(
+        span("archived", "gw", start, error=True)
+    )
+
+    flaky = FlakyStore(store, failures=1)
+    restarted = TailSampler(flaky, settings, clock=clock)
+    failed = restarted.ingest(
+        span("archived", "down", start + 5, parent="gw")
+    )
+    assert failed["status"] == "write_failed"
+    summary = restarted.staged_summary("archived")
+    assert summary["staged_spans"] == 1
+    assert summary["write_failed"] is True
+    # The segment is not lost from the account either.
+    assert restarted.stats()["staged_spans"] == 1
+
+    retry = restarted.ingest(span("archived", "down", start + 5, parent="gw"))
+    assert retry["status"] == "duplicate"
+    assert retry["written"] is True
+    assert store.get_trace("archived")["span_count"] == 2
+    assert restarted.stats()["staged_spans"] == 0
+
+
+def test_stats_staged_spans_matches_actual_staging_under_load(
+    settings, store, clock
+):
+    """``/stats`` staged counts must equal the spans really held in memory,
+    including across writes, evictions and re-reports."""
+    from app.sampler import TailSampler
+
+    sampler = TailSampler(store, settings, clock=clock)
+    start = clock.now - 500
+
+    def actual_staged():
+        with sampler._lock:
+            return sum(t.staged_count for t in sampler._traces.values())
+
+    # Some error-free traffic, then an error trace that flushes immediately.
+    for i in range(20):
+        sampler.ingest(span("ok", f"ok-{i}", start + i))
+    sampler.ingest(span("err", "err-0", start, error=True))
+    assert sampler.stats()["staged_spans"] == actual_staged() == 20
+
+    # Fill past the cap to exercise whole-trace eviction.
+    for i in range(settings.max_staged_spans):
+        sampler.ingest(span("filler", f"f-{i}", start + i))
+    assert sampler.stats()["staged_spans"] == actual_staged()
+    assert sampler.stats()["staged_spans"] <= settings.max_staged_spans
+
+    # Re-reports and merges keep the account honest.
+    sampler.ingest(span("err", "err-1", start + 1, parent="err-0"))
+    assert sampler.stats()["staged_spans"] == actual_staged()
+    sampler.ingest(span("err", "err-1", start + 1, parent="err-0"))
+    assert sampler.stats()["staged_spans"] == actual_staged()
+
+
+def test_concurrent_reports_of_one_span_store_it_once(settings, store, clock):
+    """Concurrent duplicate reports (even while a write is in progress) end
+    with exactly one row for the span and an honest staged count."""
+    from app.sampler import TailSampler
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowStore(FlakyStore):
+        def write_trace(self, *args, **kwargs):
+            entered.set()
+            assert release.wait(timeout=5)
+            return super().write_trace(*args, **kwargs)
+
+    sampler = TailSampler(SlowStore(store, failures=0), settings, clock=clock)
+    start = clock.now - 500
+
+    writer = threading.Thread(
+        target=sampler.ingest, args=(span("t", "gw", start, error=True),)
+    )
+    writer.start()
+    assert entered.wait(timeout=5)
+
+    # The same span is re-reported from several threads during the write.
+    riders = [
+        threading.Thread(
+            target=sampler.ingest, args=(span("t", "gw", start, error=True),)
+        )
+        for _ in range(4)
+    ]
+    for t in riders:
+        t.start()
+    for t in riders:
+        t.join(timeout=5)
+
+    release.set()
+    writer.join(timeout=5)
+
+    assert store.get_trace("t")["span_count"] == 1
+    assert sampler.stats()["staged_spans"] == 0
+
+
+def test_fill_during_archive_check_keeps_re_report_and_honest_stats(
+    settings, store, clock
+):
+    """After a restart the archive-existence read happens without the lock.
+    Filling the cap while that read is in flight must neither evict the
+    (possibly archived) chain nor desynchronise the staged-span account."""
+    from app.sampler import TailSampler
+
+    start = clock.now - 5_000
+    TailSampler(store, settings, clock=clock).ingest(
+        span("archived", "gw", start, error=True)
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    real_exists = store.trace_exists
+
+    def slow_exists(trace_id):
+        if trace_id == "archived":
+            entered.set()
+            assert release.wait(timeout=5)
+        return real_exists(trace_id)
+
+    store.trace_exists = slow_exists
+    sampler = TailSampler(store, settings, clock=clock)
+
+    rider = threading.Thread(
+        target=sampler.ingest,
+        args=(span("archived", "down", start + 10, parent="gw"),),
+    )
+    rider.start()
+    assert entered.wait(timeout=5)
+
+    # Saturate staging from other threads while the check read is blocked.
+    def fill():
+        for i in range(settings.max_staged_spans):
+            sampler.ingest(span("filler", f"f-{i}", start + i))
+
+    filler = threading.Thread(target=fill)
+    filler.start()
+    filler.join(timeout=10)
+    release.set()
+    rider.join(timeout=5)
+
+    def actual_staged():
+        with sampler._lock:
+            return sum(t.staged_count for t in sampler._traces.values())
+
+    assert sampler.stats()["staged_spans"] == actual_staged()
+    trace = store.get_trace("archived")
+    assert trace["span_count"] == 2
+    assert trace["dropped_segments"] == 0
+    assert trace["missing_parent_span_ids"] == []
